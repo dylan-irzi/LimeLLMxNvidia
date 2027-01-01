@@ -1,0 +1,15 @@
+.work/
+build*/
+*.gguf
+*.gguf.part
+dist/
+results/
+__pycache__/
+rust/target/
+/npu/
+/npu-build/
+/rk232/
+/llama-source.tar.gz
+/bin/
+/libedgecore_runtime.a
+/target/
