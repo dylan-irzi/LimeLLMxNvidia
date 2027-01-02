@@ -1,7 +1,42 @@
 //! Bucle de respuesta: lectura por lotes, elección del token y comprobación del borrador.
-use crate::engine::{Engine, BATCH, ROWS};
-use anyhow::{ensure, Result};
+use crate::{cuda::Gpu, engine::{self, Engine, Guess, ROWS}};
+use anyhow::{bail, ensure, Result};
 use std::time::Instant;
+
+/// Lo que el bucle necesita de un motor.
+pub trait Lm {
+    fn gpu(&self) -> &Gpu;
+    fn ctx(&self) -> usize;
+    fn pos(&self) -> usize;
+    /// Tokens por lote al leer.
+    fn batch(&self) -> usize;
+    fn vocab(&self) -> usize;
+    /// Añade tokens y deja los logits de los `outputs` últimos.
+    fn eval(&mut self, ids: &[u32], outputs: usize) -> Result<()>;
+    fn greedy(&self, rows: usize) -> Result<Vec<Guess>>;
+    fn logits(&self, row: usize) -> Result<Vec<f32>>;
+    fn rewind(&mut self, p: usize) -> Result<()>;
+    fn has_draft(&self) -> bool { false }
+    /// Propuestas por lote y confianza mínima con la que compensa comprobarlas (medido en la GTX 1070).
+    fn drafting(&self) -> (usize, f32) { (4, 0.3) }
+    fn observe(&mut self, _row: usize) -> Result<()> { Ok(()) }
+    fn propose(&mut self, _id: u32) -> Result<Guess> { bail!("Sin borrador") }
+    fn report(&mut self) -> Option<String> { None }
+}
+impl Lm for Engine {
+    fn gpu(&self) -> &Gpu { &self.gpu }
+    fn ctx(&self) -> usize { self.ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn batch(&self) -> usize { engine::BATCH }
+    fn vocab(&self) -> usize { self.model.p.vocab }
+    fn eval(&mut self, ids: &[u32], outputs: usize) -> Result<()> { Engine::eval(self, ids, outputs) }
+    fn greedy(&self, rows: usize) -> Result<Vec<Guess>> { Engine::greedy(self, rows) }
+    fn logits(&self, row: usize) -> Result<Vec<f32>> { Engine::logits(self, row) }
+    fn rewind(&mut self, p: usize) -> Result<()> { if p == 0 { self.rewind_all() } else { Engine::rewind(self, p) } Ok(()) }
+    fn has_draft(&self) -> bool { Engine::has_draft(self) }
+    fn observe(&mut self, row: usize) -> Result<()> { Engine::observe(self, row) }
+    fn propose(&mut self, id: u32) -> Result<Guess> { Engine::propose(self, id) }
+}
 
 pub struct Sampling { pub temp: f32, pub top_k: usize, pub top_p: f32, pub min_p: f32, pub seed: u64 }
 impl Sampling {
@@ -38,13 +73,13 @@ impl Sampling {
 #[derive(Default)]
 pub struct Stats { pub read: usize, pub wrote: usize, pub first_s: f64, pub write_s: f64, pub proposed: usize, pub accepted: usize, pub stop: &'static str }
 
-pub struct Generator { pub engine: Engine, pub batch: usize, sampling: Sampling, spec: usize }
+pub struct Generator { pub engine: Box<dyn Lm>, pub batch: usize, sampling: Sampling, spec: usize }
 impl Generator {
     /// `spec`: máximo de tokens que propone el borrador por lote.
-    pub fn new(engine: Engine, sampling: Sampling, spec: usize) -> Self { Self { engine, batch: BATCH, sampling, spec: spec.min(ROWS - 1) } }
+    pub fn new(engine: Box<dyn Lm>, sampling: Sampling, spec: usize) -> Self { Self { batch: engine.batch(), engine, sampling, spec: spec.min(ROWS - 1) } }
     pub fn read(&mut self, ids: &[u32]) -> Result<()> {
-        self.engine.rewind_all();
-        ensure!(ids.len() < self.engine.ctx, "La petición tiene {} tokens y el contexto es de {}", ids.len(), self.engine.ctx);
+        self.engine.rewind(0)?;
+        ensure!(ids.len() < self.engine.ctx(), "La petición tiene {} tokens y el contexto es de {}", ids.len(), self.engine.ctx());
         let last = ids.len().div_ceil(self.batch);
         for (i, c) in ids.chunks(self.batch).enumerate() { self.engine.eval(c, (i + 1 == last) as usize)?; }
         Ok(())
@@ -68,6 +103,7 @@ impl Generator {
         s.first_s = start.elapsed().as_secs_f64();
         let start = Instant::now();
         let (draft, mut depth) = (self.engine.has_draft() && self.spec > 0, self.spec as f32);
+        let least = self.engine.drafting().1;
         let mut queue = vec![id];
         'all: loop {
             for &t in &queue {
@@ -77,8 +113,8 @@ impl Generator {
                 if s.wrote == max_new { break 'all; }
             }
             id = *queue.last().unwrap();
-            let room = (self.engine.ctx - self.engine.pos).min(max_new - s.wrote);
-            if self.engine.pos >= self.engine.ctx { s.stop = "context"; break; }
+            let room = (self.engine.ctx() - self.engine.pos()).min(max_new - s.wrote);
+            if self.engine.pos() >= self.engine.ctx() { s.stop = "context"; break; }
             // El borrador propone mientras esté seguro; todo se comprueba en un solo lote.
             let mut batch = vec![id];
             if draft {
@@ -86,18 +122,18 @@ impl Generator {
                 while batch.len() <= limit {
                     let g = self.engine.propose(*batch.last().unwrap())?;
                     sure *= g.p;
-                    if sure < 0.3 { break; }
+                    if sure < least { break; }
                     batch.push(g.id);
                 }
             }
-            let at = self.engine.pos;
+            let at = self.engine.pos();
             self.engine.eval(&batch, batch.len())?;
             queue = self.choose(batch.len(), &batch[1..])?;
             let good = queue.len() - 1;
             s.proposed += batch.len() - 1;
             s.accepted += good;
             if batch.len() > 1 { depth = (depth + if good + 1 == batch.len() { 1. } else { -0.5 }).clamp(1., self.spec as f32); }
-            self.engine.rewind(at + queue.len());
+            self.engine.rewind(at + queue.len())?;
             self.engine.observe(good)?;
         }
         s.write_s = start.elapsed().as_secs_f64();

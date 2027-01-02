@@ -1,6 +1,6 @@
 [package]
 name = "limellm"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Motor de inferencia GGUF para GPU NVIDIA Pascal (GTX 1070)"
 
@@ -13,6 +13,7 @@ memmap2 = "0.9"
 minijinja = { version = "2", features = ["loader", "json", "builtins"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 rayon = "1"
+ruzstd = "0.8"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

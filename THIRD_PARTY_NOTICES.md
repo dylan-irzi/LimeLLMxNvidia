@@ -5,6 +5,7 @@
 | Componente | Ruta | Licencia | Notas |
 | --- | --- | --- | --- |
 | Tablas de los formatos IQ de ggml | `src/tables.rs` | MIT, "The ggml authors" | Generadas a partir de `ggml-common.h` de llama.cpp, revisión `a1798caa4710c4e0a59bdad63f2e8aae69e1b65f` |
+| Formato Strata v1 | `src/strata.rs` | MIT, Strata | Lector escrito para este proyecto a partir de la descripción y el código de [Strata](https://github.com/Niko1221/Strata); no incluye código suyo |
 | Expresiones de los pretokenizadores | `src/tokenizer.rs` | MIT, "The ggml authors" | Las mismas reglas que `src/llama-vocab.cpp` de llama.cpp |
 
 ```
@@ -36,7 +37,7 @@ SOFTWARE.
 Se descargan al compilar y quedan enlazadas en el binario. Versiones exactas en `Cargo.lock`.
 
 - MIT o Apache-2.0: anyhow, bit-set, bit-vec, cfg-if, crossbeam-deque, crossbeam-epoch, crossbeam-utils, either, equivalent, half, hashbrown, indexmap, itoa, libc, memmap2, rayon, rayon-core, regex-automata, regex-syntax, serde, serde_core, serde_json
-- MIT: fancy-regex, zmij
+- MIT: fancy-regex, ruzstd, twox-hash, zmij
 - Apache-2.0: memo-map, minijinja, minijinja-contrib
 - Unlicense o MIT: aho-corasick, memchr
 - BSD-2-Clause, Apache-2.0 o MIT: zerocopy

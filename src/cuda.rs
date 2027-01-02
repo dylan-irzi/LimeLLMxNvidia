@@ -40,6 +40,10 @@ api! {
     up_async = "cuMemcpyHtoDAsync_v2"(Ptr, *const c_void, usize, Handle);
     down = "cuMemcpyDtoH_v2"(*mut c_void, Ptr, usize);
     copy = "cuMemcpyDtoD_v2"(Ptr, Ptr, usize);
+    host_ptr = "cuMemHostGetDevicePointer_v2"(*mut Ptr, *mut c_void, c_uint);
+    stream = "cuStreamCreate"(*mut Handle, c_uint);
+    query = "cuStreamQuery"(Handle);
+    after = "cuStreamWaitEvent"(Handle, Handle, c_uint);
     launch = "cuLaunchKernel"(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *const *const c_void, *const *const c_void);
     together = "cuLaunchCooperativeKernel"(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *const *const c_void);
     occupancy = "cuOccupancyMaxActiveBlocksPerMultiprocessor"(*mut c_int, Handle, c_int, usize);
@@ -77,7 +81,7 @@ fn check(code: c_int, what: &str) -> Result<()> {
 }
 
 impl Gpu {
-    pub fn open(ordinal: i32) -> Result<Self> {
+    pub fn open(ordinal: i32, kernels: &str) -> Result<Self> {
         let api = Api::load()?;
         unsafe {
             check((api.init)(0), "cuInit")?;
@@ -98,7 +102,7 @@ impl Gpu {
             // LIMELLM_PTX permite probar otros kernels sin recompilar.
             let ptx = match std::env::var_os("LIMELLM_PTX") {
                 Some(f) => CString::new(std::fs::read(f)?)?,
-                None => CString::new(include_str!("../kernels/pascal.ptx"))?,
+                None => CString::new(kernels)?,
             };
             let mut log = vec![0u8; 8192];
             let keys = [5, 6]; // búfer del registro de errores y su tamaño
@@ -126,6 +130,7 @@ impl Gpu {
         check(unsafe { (self.api.zero)(p, 0, n) }, "cuMemsetD8")?;
         Ok(p)
     }
+    pub fn clear(&self, p: Ptr, bytes: usize) -> Result<()> { check(unsafe { (self.api.zero)(p, 0, bytes) }, "cuMemsetD8") }
     pub fn upload<T: Copy>(&self, to: Ptr, v: &[T]) -> Result<()> {
         check(unsafe { (self.api.up)(to, v.as_ptr().cast(), size_of_val(v)) }, "cuMemcpyHtoD")
     }
@@ -143,6 +148,23 @@ impl Gpu {
     pub fn sync(&self) -> Result<()> {
         check(unsafe { (self.api.sync)() }, "cuCtxSynchronize")
     }
+    /// Memoria de la CPU fijada que la GPU también ve: puntero de la CPU y de la GPU.
+    pub fn shared<T: Copy>(&self, n: usize) -> Result<(&'static mut [T], Ptr)> {
+        let (mut p, mut d) = (null_mut(), 0);
+        unsafe {
+            check((self.api.host)(&mut p, n * size_of::<T>(), 2), "cuMemHostAlloc")?;
+            check((self.api.host_ptr)(&mut d, p, 0), "cuMemHostGetDevicePointer")?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, n * size_of::<T>());
+            Ok((std::slice::from_raw_parts_mut(p.cast(), n), d))
+        }
+    }
+    /// Memoria fijada sin iniciar, para copiar deprisa a la GPU; `None` si el sistema no da tanta.
+    pub fn pinned(&self, bytes: usize) -> Option<&'static mut [u8]> {
+        let mut p = null_mut();
+        unsafe { ((self.api.host)(&mut p, bytes, 0) == 0).then(|| std::slice::from_raw_parts_mut(p.cast(), bytes)) }
+    }
+    /// Entrega ya a la GPU lo que el driver tenga en cola.
+    pub fn flush(&self) { unsafe { (self.api.query)(null_mut()); } }
     fn function(&self, name: &str) -> Result<Handle> {
         if let Some(&f) = self.functions.borrow().get(name) {
             return Ok(f as Handle);
@@ -248,6 +270,29 @@ impl Staging {
             fill(std::slice::from_raw_parts_mut(p.cast(), floats))?;
             check((gpu.api.up_async)(to, p, floats * 4, null_mut()), "cuMemcpyHtoDAsync")?;
             check((gpu.api.record)(e, null_mut()), "cuEventRecord")
+        }
+    }
+}
+
+/// Copias en paralelo con los kernels.
+pub struct Lane { stream: Handle, event: Handle }
+impl Lane {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let mut l = Self { stream: null_mut(), event: null_mut() };
+        check(unsafe { (gpu.api.stream)(&mut l.stream, 0) }, "cuStreamCreate")?;
+        check(unsafe { (gpu.api.event)(&mut l.event, 2) }, "cuEventCreate")?;
+        Ok(l)
+    }
+    /// `from` debe seguir vivo y sin cambios hasta que acabe la copia.
+    pub fn send(&self, gpu: &Gpu, to: Ptr, from: &'static [u8]) -> Result<()> {
+        check(unsafe { (gpu.api.up_async)(to, from.as_ptr().cast(), from.len(), self.stream) }, "cuMemcpyHtoDAsync")
+    }
+    /// Los kernels que se lancen después esperan a las copias ya encargadas.
+    pub fn join(&self, gpu: &Gpu) -> Result<()> {
+        unsafe {
+            check((gpu.api.record)(self.event, self.stream), "cuEventRecord")?;
+            (gpu.api.query)(self.stream);
+            check((gpu.api.after)(null_mut(), self.event, 0), "cuStreamWaitEvent")
         }
     }
 }

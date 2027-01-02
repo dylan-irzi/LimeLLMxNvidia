@@ -6,13 +6,18 @@ mod gguf;
 mod model;
 mod pack;
 mod quant;
+mod qwen4;
 mod selftest;
+mod strata;
 mod tables;
 mod tokenizer;
 
 use anyhow::{bail, ensure, Context, Result};
-use engine::{Engine, BATCH};
-use generate::{Generator, Sampling};
+use engine::Engine;
+use generate::{Generator, Lm, Sampling};
+
+const PASCAL: &str = include_str!("../kernels/pascal.ptx");
+const QWEN4: &str = include_str!("../kernels/qwen4.ptx");
 use serde_json::json;
 use std::{collections::HashMap, io::Write, path::{Path, PathBuf}, time::Instant};
 
@@ -24,9 +29,11 @@ limellm --model modelo.gguf --bench [--pp 512] [--tg 128] [--repeat 3]
 limellm --selftest                               comprueba los kernels en esta GPU
 limellm --model modelo.gguf --info               contenido del GGUF y compatibilidad
 
+También acepta Qwen4-35B-A3B en formato Strata (.strata), con la tabla PLE y tokenizer.json en la misma carpeta.
+
   --file F          lee la petición de un archivo      --system T   instrucciones de sistema
   --raw             sin plantilla de chat              --think      activa el razonamiento si la plantilla lo tiene
-  --draft F|off     borrador gemma4-assistant          --ctx N      contexto (4096)
+  --draft F|off     borrador gemma4-assistant o MTP    --ctx N      contexto (4096)
   --max-new N       tokens de respuesta (512)          --gpu N      GPU que se usa (0)
   --temp T          0 = siempre el más probable (0)    --top-k N  --top-p P  --min-p P  --seed N
   --ignore-eos      no parar en el fin de turno        --tokens     muestra los tokens de la petición y sale
@@ -63,11 +70,13 @@ fn run() -> Result<()> {
     let a = Args::parse()?;
     if a.has("version") { println!("limellm {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
     if a.has("help") || a.0.is_empty() { println!("{HELP}"); return Ok(()); }
-    if a.has("selftest") { return selftest::run(&cuda::Gpu::open(a.num("gpu", 0)?)?); }
-    if a.has("speedtest") { return selftest::speed(&cuda::Gpu::open(a.num("gpu", 0)?)?); }
+    if a.has("selftest") { selftest::run(&cuda::Gpu::open(a.num("gpu", 0)?, PASCAL)?)?; return qwen4::selftest(&cuda::Gpu::open(a.num("gpu", 0)?, QWEN4)?); }
+    if a.has("speedtest") { return selftest::speed(&cuda::Gpu::open(a.num("gpu", 0)?, PASCAL)?); }
     let start = Instant::now();
     let path = PathBuf::from(a.get("model").context("Falta --model")?);
-    let g = gguf::Gguf::open(&path)?;
+    let packed = strata::is_strata(&path);
+    if packed && a.has("info") { return pack_info(&strata::Pack::open(&path)?); }
+    let g = if packed { strata::vocabulary(&path)? } else { gguf::Gguf::open(&path)? };
     if a.has("info") { return info(&g); }
     if let Some(name) = a.get("decode") {
         // Para tools/check_quant.py: un tensor en f32 por la salida estándar.
@@ -86,7 +95,7 @@ fn run() -> Result<()> {
     let bench = a.has("bench");
     let (pp, tg) = (a.num("pp", 512usize)?, a.num("tg", 128usize)?);
     let raw_ids = a.get("ids").map(|v| v.split([',', ' ']).filter(|x| !x.is_empty()).map(str::parse).collect::<Result<Vec<u32>, _>>()).transpose().context("--ids")?;
-    let tok = if bench || raw_ids.is_some() { None } else { Some(tokenizer::Tokenizer::new(&g)?) };
+    let tok = if bench && !packed || raw_ids.is_some() { None } else { Some(tokenizer::Tokenizer::new(&g)?) };
     let encode = |turns: &[String]| -> Result<Vec<u32>> {
         let tok = tok.as_ref().unwrap();
         if a.has("raw") {
@@ -102,31 +111,48 @@ fn run() -> Result<()> {
         (_, Some(f)) => Some(std::fs::read_to_string(f).with_context(|| f.to_owned())?),
         _ => None,
     };
-    let ids = match &text { _ if raw_ids.is_some() => raw_ids.unwrap(), Some(t) if !bench => encode(std::slice::from_ref(t))?, _ => vec![] };
+    let ids = match &text { _ if raw_ids.is_some() => raw_ids.unwrap(), Some(t) if !bench || packed => encode(std::slice::from_ref(t))?, _ => vec![] };
     if a.has("tokens") { println!("{}", serde_json::to_string(&ids)?); return Ok(()); }
     ensure!(bench || a.has("chat") || !ids.is_empty(), "Falta --prompt, --file, --chat o --bench");
 
-    let gpu = cuda::Gpu::open(a.num("gpu", 0)?)?;
+    let gpu = cuda::Gpu::open(a.num("gpu", 0)?, if packed { QWEN4 } else { PASCAL })?;
     let side = match a.get("draft") {
+        _ if packed => None,
         Some("off") => None,
         Some(f) => Some(PathBuf::from(f)),
         None => beside(&path, &g),
     };
     let side = match side { Some(f) => Some(gguf::Gguf::open(&f)?), None => None };
     let max_new = a.num("max-new", 512usize)?;
-    let train = g.int(&format!("{}.context_length", g.text("general.architecture").unwrap_or(""))).unwrap_or(4096) as usize;
+    let train = g.int(&format!("{}.context_length", g.text("general.architecture").unwrap_or(""))).unwrap_or(if packed { 262144 } else { 4096 }) as usize;
     let ctx = a.num("ctx", if bench { pp.max(64) + tg + 16 } else { (ids.len() + max_new + 16).max(4096).min(train) })?;
     let need: usize = g.tensors.values().filter(|t| t.name != "per_layer_token_embd.weight" && t.dims.len() > 1).map(pack::bytes).sum();
     let (free, _) = gpu.memory()?;
     ensure!(need < free, "El modelo necesita {} MiB solo para los pesos y la GPU tiene {} MiB libres", need >> 20, free >> 20);
-    let engine = Engine::new(gpu, &g, ctx, side.as_ref())?;
-    let (after, total) = engine.gpu.memory()?;
-    eprintln!("{} (compute {}.{}), {} MiB usados, {} de {} MiB libres, KV {} MiB, carga {:.1} s{}", engine.gpu.name, engine.gpu.compute.0, engine.gpu.compute.1,
-        free.saturating_sub(after) >> 20, after >> 20, total >> 20, engine.kv_bytes() >> 20, start.elapsed().as_secs_f32(), if engine.has_draft() { ", con borrador" } else { "" });
-    if bench { return speed(engine, pp, tg, a.num("repeat", 3)?, a.num("batch", BATCH)?.clamp(1, BATCH)); }
+    let (engine, note): (Box<dyn Lm>, String) = if packed {
+        let side = match a.get("draft") {
+            Some("off") => None,
+            Some(f) => Some(PathBuf::from(f)),
+            None => strata::beside(&path, |n| n.contains("MTP") && n.ends_with(".strata")),
+        };
+        let side = match side.filter(|_| !bench) { Some(f) => Some(strata::Pack::open(&f).with_context(|| f.display().to_string())?), None => None };
+        let e = qwen4::Engine::new(gpu, strata::Pack::open(&path)?, &path, ctx, side.as_ref())?;
+        let note = format!(", {} expertos en la GPU ({} MiB){}", e.resident.0, e.resident.1 >> 20, if e.has_draft() { ", con borrador" } else { "" });
+        (Box::new(e), note)
+    } else {
+        let e = Engine::new(gpu, &g, ctx, side.as_ref())?;
+        let note = format!(", KV {} MiB{}", e.kv_bytes() >> 20, if e.has_draft() { ", con borrador" } else { "" });
+        (Box::new(e), note)
+    };
+    let (after, total) = engine.gpu().memory()?;
+    eprintln!("{} (compute {}.{}), {} MiB usados, {} de {} MiB libres, carga {:.1} s{note}", engine.gpu().name, engine.gpu().compute.0, engine.gpu().compute.1,
+        free.saturating_sub(after) >> 20, after >> 20, total >> 20, start.elapsed().as_secs_f32());
+    let batch = a.num("batch", engine.batch())?.clamp(1, engine.batch());
+    if bench { return speed(engine, &ids, pp, tg, a.num("repeat", 3)?, batch); }
     let sampling = Sampling { temp: a.num("temp", 0.)?, top_k: a.num("top-k", 64)?, top_p: a.num("top-p", 0.95)?, min_p: a.num("min-p", 0.)?, seed: a.num("seed", 1)? };
-    let mut gen = Generator::new(engine, sampling, a.num("spec", 4)?);
-    gen.batch = a.num("batch", BATCH)?.clamp(1, BATCH);
+    let spec = a.num("spec", engine.drafting().0)?;
+    let mut gen = Generator::new(engine, sampling, spec);
+    gen.batch = batch;
     if let Some(f) = a.get("logits") {
         // --tail N: los N últimos tokens van en un lote corto con logits en todas las filas, como al escribir.
         let tail = a.num("tail", 0usize)?.min(ids.len() - 1);
@@ -145,6 +171,8 @@ fn run() -> Result<()> {
             Ok(out.flush()?)
         })?;
         writeln!(out)?;
+        gen.engine.gpu().print_profile("Respuesta");
+        if let Some(r) = gen.engine.report() { eprintln!("{r}"); }
         eprintln!("{}", json!({
             "prompt_tokens": s.read, "output_tokens": s.wrote, "ttft_ms": round(s.first_s * 1e3), "prefill_tps": round(s.read as f64 / s.first_s),
             "generation_tps": (s.wrote > 1).then(|| round((s.wrote - 1) as f64 / s.write_s)),
@@ -181,6 +209,17 @@ fn beside(path: &Path, g: &gguf::Gguf) -> Option<PathBuf> {
     list.into_iter().find(|p| gguf::Gguf::open(p).is_ok_and(|d| d.text("general.architecture") == Some("gemma4-assistant") && d.int("gemma4-assistant.embedding_length_out") == want))
 }
 
+fn pack_info(p: &strata::Pack) -> Result<()> {
+    println!("Strata v1: {}, {:.2} GiB, {} tensores y {} expertos", p.name, p.bytes as f64 / (1u64 << 30) as f64, p.tensors.len(), p.experts.len());
+    let mut kinds: HashMap<String, (usize, usize)> = HashMap::new();
+    for t in p.tensors.values() { let e = kinds.entry(t.format.to_owned()).or_default(); e.0 += 1; e.1 += t.data.len(); }
+    for x in &p.experts { let e = kinds.entry(format!("expertos {}/{}", x.up, x.down)).or_default(); e.0 += 1; e.1 += strata::Pack::expert_size(x); }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort();
+    for (k, (n, b)) in kinds { println!("  {k:<14} {n:>5}, {:>6} MiB", b >> 20); }
+    Ok(())
+}
+
 fn info(g: &gguf::Gguf) -> Result<()> {
     println!("GGUF v{}, {:.2} GiB, {} tensores", g.version, g.bytes as f64 / (1u64 << 30) as f64, g.tensors.len());
     for k in &g.keys {
@@ -204,26 +243,28 @@ fn info(g: &gguf::Gguf) -> Result<()> {
 }
 
 /// Como llama-bench: lectura de pp tokens y escritura de tg, sin borrador.
-fn speed(mut e: Engine, pp: usize, tg: usize, repeat: usize, batch: usize) -> Result<()> {
-    let vocab = e.model.p.vocab as u32;
-    let ids: Vec<u32> = (0..pp.max(1) as u32).map(|i| (i.wrapping_mul(7919) + 1000) % vocab).collect();
+fn speed(mut e: Box<dyn Lm>, text: &[u32], pp: usize, tg: usize, repeat: usize, batch: usize) -> Result<()> {
+    let vocab = e.vocab() as u32;
+    // Con un texto, sus tokens: en un modelo de expertos la velocidad depende de cuáles se usan.
+    let ids: Vec<u32> = (0..pp.max(1)).map(|i| if text.is_empty() { ((i as u32).wrapping_mul(7919) + 1000) % vocab } else { text[i % text.len()] }).collect();
     let (mut read, mut write) = (vec![], vec![]);
     for r in 0..=repeat {
         // La primera vuelta calienta cachés y relojes y no cuenta.
-        e.rewind_all();
+        e.rewind(0)?;
         let t = Instant::now();
         for (i, c) in ids.chunks(batch).enumerate() { e.eval(c, ((i + 1) * batch >= ids.len()) as usize)?; }
         let mut id = e.greedy(1)?[0].id;
         let a = t.elapsed().as_secs_f64();
-        if r == repeat { e.gpu.print_profile(&format!("Lectura de {pp} tokens")); } else { e.gpu.clear_profile(); }
+        if r == repeat { e.gpu().print_profile(&format!("Lectura de {pp} tokens")); } else { e.gpu().clear_profile(); }
         let t = Instant::now();
         for _ in 0..tg { e.eval(&[id], 1)?; id = e.greedy(1)?[0].id; }
         let b = t.elapsed().as_secs_f64();
-        if r == repeat { e.gpu.print_profile(&format!("Escritura de {tg} tokens")); } else { e.gpu.clear_profile(); }
+        if r == repeat { e.gpu().print_profile(&format!("Escritura de {tg} tokens")); } else { e.gpu().clear_profile(); }
         if r > 0 { read.push(pp as f64 / a); write.push(tg as f64 / b); }
     }
     let stat = |v: &[f64]| { let m = v.iter().sum::<f64>() / v.len() as f64; (round(m), round((v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt())) };
     let ((a, da), (b, db)) = (stat(&read), stat(&write));
-    println!("{}", json!({"gpu": e.gpu.name, "pp": pp, "pp_tps": a, "pp_dev": da, "tg": tg, "tg_tps": b, "tg_dev": db}));
+    if let Some(r) = e.report() { eprintln!("{r}"); }
+    println!("{}", json!({"gpu": e.gpu().name, "pp": pp, "pp_tps": a, "pp_dev": da, "tg": tg, "tg_tps": b, "tg_dev": db}));
     Ok(())
 }
